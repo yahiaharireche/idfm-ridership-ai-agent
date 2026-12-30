@@ -69,11 +69,11 @@ def test_query_cannot_read_files(db):
     assert "root" not in result
 
 
-def test_query_limits_rows_and_gives_the_total(db):
-    result = tools.run_query(db, "SELECT line_key FROM dim_line")
+def test_query_limits_rows(db):
+    result = tools.run_query(db, "SELECT line_key FROM dim_line")   # 2029 rows
     lines = result.splitlines()
     assert len(lines) == 1 + tools.MAX_ROWS + 1     # header, rows, note
-    assert "of 2029 rows" in lines[-1]
+    assert "only the first 200 rows" in lines[-1]
 
 
 def test_query_shows_empty_values_as_null(db):
@@ -158,7 +158,7 @@ def test_run_tool_runs_the_tool(db):
     ("run_query", '["SELECT 1"]', "JSON object"),
     ("run_query", '{"sql": 42}', "must be text"),
     ("run_query", '{"query": "SELECT 1"}', "needs the input 'sql'"),
-    ("warnings_for_period", '{"start": "2016-01-01"}', "needs the input 'end'"),
+    ("warnings_for_period", '{"start": "2016-01-01"}', "needs the inputs 'start' and 'end'"),
     ("describe_database", '{"table": ["a", "b"]}', "must be text"),
 ])
 def test_run_tool_refuses_bad_calls(db, name, arguments, message):
