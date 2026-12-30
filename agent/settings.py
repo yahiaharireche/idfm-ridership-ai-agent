@@ -45,6 +45,18 @@ def yes_no(name, default):
     return value == "1"
 
 
+def words(name, default):
+    """A list setting, written as values separated by commas."""
+    value = os.environ.get(name)
+    if not value:
+        return default
+    found = []
+    for part in value.split(","):
+        if part.strip():
+            found.append(part.strip())
+    return tuple(found)
+
+
 # --- the data ---
 
 DATABASE = text("AGENT_DATABASE", "data/model/ridership.duckdb")
@@ -62,15 +74,24 @@ MAX_COST_PER_QUESTION = number("AGENT_MAX_COST_PER_QUESTION", 0.05)
 
 RUNS = text("AGENT_RUNS_FOLDER", "runs")
 
-# --- the public app ---
+# --- the public API ---
 
 QUESTIONS_PER_MINUTE = number("AGENT_QUESTIONS_PER_MINUTE", 5, int)
 DAILY_SPENDING_LIMIT = number("AGENT_DAILY_SPENDING_LIMIT", 0.50)
 LIMITS_DATABASE = text("AGENT_LIMITS_DATABASE", "data/app/limits.sqlite")
 CONCURRENT_QUESTIONS = number("AGENT_CONCURRENT_QUESTIONS", 3, int)
 
+# A question that cannot start at once waits this long for a free place, then
+# is refused, rather than hold its connection open for ever.
+QUEUE_WAIT_SECONDS = number("AGENT_QUEUE_WAIT_SECONDS", 30)
+
+# The keys allowed to ask, separated by commas. Empty means anyone may ask,
+# which is only safe on this computer, or behind something that already
+# decides who may reach the app.
+API_KEYS = words("AGENT_API_KEYS", ())
+
 # Only safe to turn on when a proxy we control stands in front of the app (see
-# client_ip in app.py). Otherwise anyone could pretend to be someone else.
+# client_ip in api.py). Otherwise anyone could pretend to be someone else.
 BEHIND_PROXY = yes_no("AGENT_BEHIND_PROXY", False)
 
 HOST = text("AGENT_HOST", "127.0.0.1")     # this computer only, by default

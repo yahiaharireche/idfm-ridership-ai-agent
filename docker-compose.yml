@@ -1,5 +1,7 @@
 # How to run the image on this computer: docker compose up --build
-# Then open http://localhost:7860
+# Then open http://localhost:7860/docs , or ask a question:
+#   curl -s localhost:7860/ask -H 'content-type: application/json' \
+#        -d '{"question": "How many metro and train taps were there in 2019?"}'
 
 services:
   app:

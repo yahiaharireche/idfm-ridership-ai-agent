@@ -1,4 +1,4 @@
-# The recipe for the app's image: the code and its libraries, nothing else.
+# The recipe for the API's image: the code and its libraries, nothing else.
 # The database and the API key are given to the container when it starts (see
 # docker-compose.yml), so they are never inside the image.
 
@@ -12,7 +12,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY agent/ agent/
-COPY app.py .
+COPY api.py .
 
 # The app does not run as the all-powerful root user, and can only write in
 # /state: the spending counters and the saved runs.
@@ -29,4 +29,4 @@ ENV PYTHONUNBUFFERED=1 \
 
 EXPOSE 7860
 
-CMD ["python", "app.py"]
+CMD ["python", "api.py"]

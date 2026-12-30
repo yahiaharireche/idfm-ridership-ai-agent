@@ -2,6 +2,6 @@
 # file, like a secret, stays out unless it is listed here.
 *
 !requirements.txt
-!app.py
+!api.py
 !agent/
 **/__pycache__
