@@ -230,87 +230,55 @@ def short(error):
 # --- what the model is told about the tools ----------------------------------
 #
 # This list is sent to the model with every request. It is all the model knows
-# about the tools: it cannot read the code above. Each entry is a name, a
-# description saying what the tool does and when to use it, and the inputs it
-# takes, written in JSON Schema (type, meaning, required or not).
+# about the tools: it cannot read the code above. Each tool is a name, a
+# description saying what it does and when to use it, and its inputs. Every
+# input is text, so tool() writes the JSON Schema around them.
+
+def tool(name, description, inputs, required=()):
+    """One tool, in the format the model service expects."""
+    properties = {}
+    for key, meaning in inputs.items():
+        properties[key] = {"type": "string", "description": meaning}
+    return {"type": "function", "function": {
+        "name": name,
+        "description": description,
+        "parameters": {"type": "object", "properties": properties, "required": list(required)},
+    }}
+
 
 TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "describe_database",
-            "description": (
-                "Lists what is in the ridership database. Without a table name: every "
-                "table, its size and what it holds. With a table name: every column of "
-                "that table, its type and its meaning. Use it before writing a query, "
-                "to get the exact table and column names."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "table": {
-                        "type": "string",
-                        "description": "A table name, e.g. fact_rail_daily. Leave out to list all tables.",
-                    },
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_query",
-            "description": (
-                "Runs one read-only SQL query on the ridership database (DuckDB SQL) and "
-                "returns the result as text. Only one SELECT statement is allowed. At most "
-                + str(MAX_ROWS) + " rows come back, with the total count when there are "
-                "more, and a query running longer than " + str(TIMEOUT_SECONDS) + " seconds "
-                "is stopped: aggregate with SUM, COUNT and GROUP BY rather than reading "
-                "raw rows. Errors come back as text starting with 'Error:'; read them and "
-                "fix the query."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "sql": {
-                        "type": "string",
-                        "description": "One SELECT statement.",
-                    },
-                },
-                "required": ["sql"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "warnings_for_period",
-            "description": (
-                "Lists the known problems in the data that overlap a period: what each "
-                "one makes unreliable (totals, per station, per line, per ticket "
-                "category, hourly shares) and how many rows and taps it covers. Use it "
-                "for the period of every question before giving an answer, and pass on "
-                "the warnings that apply. The data covers " + str(FIRST_DAY) + " to "
-                + str(LAST_DAY) + "."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "start": {
-                        "type": "string",
-                        "description": "First day of the period, written YYYY-MM-DD.",
-                    },
-                    "end": {
-                        "type": "string",
-                        "description": "Last day of the period, written YYYY-MM-DD.",
-                    },
-                },
-                "required": ["start", "end"],
-            },
-        },
-    },
+    tool("describe_database",
+         "Lists what is in the ridership database. Without a table name: every table, its "
+         "size and what it holds. With a table name: every column of that table, its type "
+         "and its meaning. Use it before writing a query, to get the exact table and "
+         "column names.",
+         {"table": "A table name, e.g. fact_rail_daily. Leave out to list all tables."}),
+
+    tool("run_query",
+         "Runs one read-only SQL query on the ridership database (DuckDB SQL) and returns "
+         "the result as text. Only one SELECT statement is allowed. At most " + str(MAX_ROWS) +
+         " rows come back, with the total count when there are more, and a query running "
+         "longer than " + str(TIMEOUT_SECONDS) + " seconds is stopped: aggregate with SUM, "
+         "COUNT and GROUP BY rather than reading raw rows. Errors come back as text "
+         "starting with 'Error:'; read them and fix the query.",
+         {"sql": "One SELECT statement."},
+         required=["sql"]),
+
+    tool("warnings_for_period",
+         "Lists the known problems in the data that overlap a period: what each one makes "
+         "unreliable (totals, per station, per line, per ticket category, hourly shares) and "
+         "how many rows and taps it covers. Use it for the period of every question before "
+         "giving an answer, and pass on the warnings that apply. The data covers " +
+         str(FIRST_DAY) + " to " + str(LAST_DAY) + ".",
+         {"start": "First day of the period, written YYYY-MM-DD.",
+          "end": "Last day of the period, written YYYY-MM-DD."},
+         required=["start", "end"]),
 ]
+
+# Each tool's inputs, looked up by its name.
+SCHEMAS = {}
+for entry in TOOLS:
+    SCHEMAS[entry["function"]["name"]] = entry["function"]["parameters"]
 
 
 def run_tool(db, name, arguments):
@@ -318,44 +286,30 @@ def run_tool(db, name, arguments):
 
     name and arguments are exactly what the model wrote: the arguments arrive
     as JSON text, e.g. '{"sql": "SELECT 1"}'. Nothing in them is trusted. A
-    tool that does not exist, broken JSON, or a missing or unexpected input
-    all come back as an "Error:" message the model can act on, never a crash.
+    tool that does not exist, broken JSON, or a missing or non-text input all
+    come back as an "Error:" message the model can act on, never a crash.
     """
-    schema = None
-    for tool in TOOLS:
-        if tool["function"]["name"] == name:
-            schema = tool["function"]["parameters"]
-
-    names = []
-    for tool in TOOLS:
-        names.append(tool["function"]["name"])
-
+    schema = SCHEMAS.get(name)
     if schema is None:
         return ("Error: there is no tool called '" + str(name) + "'. "
-                "The tools are: " + ", ".join(names) + ".")
+                "The tools are: " + ", ".join(SCHEMAS) + ".")
 
-    # --- the inputs: valid JSON, an object, the right names, all text ---
     try:
         inputs = json.loads(arguments or "{}")
     except json.JSONDecodeError as error:
-        return "Error: the inputs are not valid JSON (" + str(error) + "). Send an object like {\"name\": \"value\"}."
-
+        return "Error: the inputs are not valid JSON (" + str(error) + ")."
     if not isinstance(inputs, dict):
-        return "Error: the inputs must be a JSON object, like {\"name\": \"value\"}."
+        return 'Error: the inputs must be a JSON object, like {"sql": "SELECT 1"}.'
 
-    allowed = schema["properties"]
-    for key in inputs:
-        if key not in allowed:
-            return ("Error: " + name + " has no input called '" + key + "'. "
-                    "Its inputs are: " + (", ".join(allowed) or "none") + ".")
-    for key in schema["required"]:
-        if key not in inputs:
-            return "Error: " + name + " needs the input '" + key + "'."
+    # Anything that is not text could crash the tool below. Inputs the tool
+    # does not take are simply never read.
     for key, value in inputs.items():
         if not isinstance(value, str):
             return "Error: the input '" + key + "' must be text."
+    for key in schema["required"]:
+        if key not in inputs:
+            return "Error: " + name + " needs the input '" + key + "'."
 
-    # --- run it ---
     if name == "describe_database":
         return describe_database(db, inputs.get("table"))
     if name == "run_query":

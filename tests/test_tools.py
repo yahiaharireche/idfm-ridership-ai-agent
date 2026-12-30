@@ -146,6 +146,31 @@ def test_warnings_refuse_bad_dates(db, start, end, message):
     assert message in result
 
 
+# --- run_tool: whatever the model writes, an answer and never a crash ---
+
+def test_run_tool_runs_the_tool(db):
+    assert tools.run_tool(db, "run_query", '{"sql": "SELECT 41 + 1 AS n"}').startswith("n\n42")
+
+
+@pytest.mark.parametrize("name, arguments, message", [
+    ("drop_everything", '{}', "no tool called"),
+    ("run_query", '{"sql": ', "not valid JSON"),
+    ("run_query", '["SELECT 1"]', "JSON object"),
+    ("run_query", '{"sql": 42}', "must be text"),
+    ("run_query", '{"query": "SELECT 1"}', "needs the input 'sql'"),
+    ("warnings_for_period", '{"start": "2016-01-01"}', "needs the input 'end'"),
+    ("describe_database", '{"table": ["a", "b"]}', "must be text"),
+])
+def test_run_tool_refuses_bad_calls(db, name, arguments, message):
+    result = tools.run_tool(db, name, arguments)
+    assert result.startswith("Error:")
+    assert message in result
+
+
+def test_run_tool_ignores_inputs_a_tool_does_not_take(db):
+    assert tools.run_tool(db, "describe_database", '{"tabel": "x"}').startswith("Tables")
+
+
 # --- after every attack above, the data is untouched ---
 
 def test_database_unchanged(db):
