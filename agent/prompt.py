@@ -1,9 +1,6 @@
-# The instructions the model reads before every question (the "system
-# prompt"): its role, the rules that make an answer defensible, and the shape
-# of the answer.
-#
-# The list of tables is not written here. It is generated from the database
-# each time, by describe_database, so it can never fall out of date.
+# The instructions the model reads before every question (the "system prompt").
+# The list of tables is added at the end, straight from the database, so it is
+# always up to date.
 
 from agent import tools
 
@@ -58,6 +55,6 @@ Your answer
 
 
 def system_prompt(db):
-    """The full instructions: the rules, then the current list of tables."""
+    """The rules, then the list of tables."""
     rules = RULES.format(first_day=tools.FIRST_DAY, last_day=tools.LAST_DAY)
     return rules + "\n" + tools.describe_database(db)
