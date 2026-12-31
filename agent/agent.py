@@ -1,7 +1,12 @@
-# The agent loop: a question goes in, an answer comes out.
+# The agent: a question goes in, an answer comes out.
+#
+# LangChain's create_agent runs the loop for us:
 #   1. send the conversation and the tools to the model
 #   2. if it asks for tools, run them and add the results to the conversation
-#   3. repeat until it answers, or a limit is reached
+#   3. repeat until it answers
+# Two small "middleware" functions below add what LangChain doesn't do itself:
+# our cost and step limits, and a second chance when the model sends broken JSON.
+#
 # Every run is saved to runs/ so any answer can be traced back to its queries.
 #
 # Run from the project root:
@@ -15,9 +20,13 @@ import time
 
 sys.path.insert(0, ".")   # so "agent" can be imported when run as a script
 
+from langchain.agents import create_agent
+from langchain.agents.middleware import after_model, wrap_model_call
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage, messages_to_dict
+
 from agent import llm, prompt, settings, tools
 
-MAX_STEPS = settings.MAX_STEPS                # stop after this many steps
+MAX_STEPS = settings.MAX_STEPS                # stop after this many model calls
 MAX_TOKENS = settings.MAX_TOKENS              # longest reply allowed per step
 MAX_COST = settings.MAX_COST_PER_QUESTION     # in dollars
 MAX_QUESTION_LENGTH = settings.MAX_QUESTION_LENGTH
@@ -37,18 +46,74 @@ def check_question(question):
     return None
 
 
-def total_cost(steps):
-    """What the steps so far have cost, in dollars."""
+def total_cost(replies):
+    """What the model's replies so far have cost, in dollars."""
     total = 0.0
-    for step in steps:
-        if step["cost"] is None:
+    for reply in replies:
+        cost = llm.cost(reply)
+        if cost is None:
             total += UNKNOWN_STEP_COST
         else:
-            total += step["cost"]
+            total += cost
     return total
 
 
-def ask(question, client=None, db=None):
+@wrap_model_call
+def limits(request, handler):
+    """Runs around every model call. When a limit is reached, this is the last
+    call: the model gets no more tools and must answer with what it has."""
+    replies = []
+    for message in request.messages:
+        if isinstance(message, AIMessage):
+            replies.append(message)
+
+    limit = None
+    if total_cost(replies) >= MAX_COST:
+        limit = "cost"
+    elif len(replies) + 1 >= MAX_STEPS:
+        limit = "steps"
+
+    if limit == "cost":
+        note = "Cost limit reached: no more tools. "
+    elif limit == "steps":
+        note = "Step limit reached: no more tools. "
+    if limit:
+        note += "Answer now with what you have found, and say plainly what remains uncertain."
+        request = request.override(messages=request.messages + [HumanMessage(note)], tool_choice="none")
+
+    started = time.time()
+    response = handler(request)   # this is where the model is actually called
+    reply = response.result[0]
+    reply.response_metadata["seconds"] = round(time.time() - started, 1)
+
+    if limit:
+        reply.response_metadata["limit_reached"] = limit
+        # Told to answer but asked for tools anyway: drop them, so they don't run.
+        reply.tool_calls = []
+        reply.invalid_tool_calls = []
+    return response
+
+
+@after_model(can_jump_to=["model"])
+def broken_json(state, runtime):
+    """When the model's tool call is not valid JSON, LangChain would just stop.
+    Instead, answer the call with an error and let the model try again."""
+    reply = state["messages"][-1]
+    if not reply.invalid_tool_calls:
+        return None
+
+    errors = []
+    for call in reply.invalid_tool_calls:
+        errors.append(ToolMessage(
+            'Error: the inputs are not valid JSON. Send them again as a JSON object, like {"sql": "SELECT 1"}.',
+            tool_call_id=call["id"] or ""))
+
+    if reply.tool_calls:
+        return {"messages": errors}                    # the valid calls in the same reply still run
+    return {"messages": errors, "jump_to": "model"}    # nothing to run: straight back to the model
+
+
+def ask(question, model=None, db=None):
     """Run the agent on one question and return everything that happened, as a dict."""
     problem = check_question(question)
     if problem:
@@ -56,93 +121,69 @@ def ask(question, client=None, db=None):
                 "seconds": 0.0, "cost": 0.0, "limit_reached": None, "error": None,
                 "step_details": [], "messages": [], "file": None}
 
-    client = client or llm.connect()
+    model = model or llm.connect()
     db = db or tools.connect()
+    instructions = prompt.system_prompt(db)
+    agent = create_agent(model, tools.make_tools(db), system_prompt=instructions,
+                         middleware=[limits, broken_json])
 
-    messages = [
-        {"role": "system", "content": prompt.system_prompt(db)},
-        {"role": "user", "content": question},
-    ]
-    steps = []
-    answer = None
-    limit_reached = None
-    error = None
     started = time.time()
+    messages = []
+    error = None
+    try:
+        # stream_mode="values" gives us the whole conversation after every step,
+        # so if the model fails half-way we still have the steps it took (and paid for).
+        for state in agent.stream({"messages": [HumanMessage(question)]},
+                                  {"recursion_limit": 100}, stream_mode="values"):
+            messages = state["messages"]
+    except Exception as e:
+        error = str(e)[:300]   # kept in the saved run; the user only sees UNAVAILABLE
 
-    for step in range(1, MAX_STEPS + 1):
-        step_started = time.time()
+    # What each tool call returned, by the call's id.
+    results = {}
+    for message in messages:
+        if isinstance(message, ToolMessage):
+            results[message.tool_call_id] = message.content
 
-        # When a limit is reached, this is the last step: no more tools, the
-        # model must answer with what it has.
-        if total_cost(steps) >= MAX_COST:
-            limit_reached = "cost"
-            messages.append({"role": "user", "content": "Cost limit reached: no more tools. Answer now "
-                             "with what you have found, and say plainly what remains uncertain."})
-        elif step == MAX_STEPS:
-            limit_reached = "steps"
-            messages.append({"role": "user", "content": "Step limit reached: no more tools. Answer now "
-                             "with what you have found, and say plainly what remains uncertain."})
-        last = limit_reached is not None
-
-        # Ask the model.
-        response = None
-        try:
-            response = client.chat.completions.create(
-                model=llm.MODEL,
-                messages=messages,
-                tools=tools.TOOLS,
-                tool_choice="none" if last else "auto",
-                max_tokens=MAX_TOKENS,
-                extra_body={"provider": {"sort": "throughput"}},   # OpenRouter: use the fastest provider
-            )
-            message = response.choices[0].message   # fails here if the reply came back empty
-            tokens_in = response.usage.prompt_tokens
-            tokens_out = response.usage.completion_tokens
-        except Exception as e:
-            answer = UNAVAILABLE
-            error = str(e)[:300]   # kept in the saved run; the user only sees UNAVAILABLE
-            if response is not None:
-                # A reply did arrive, so it may have been charged for.
-                steps.append({"step": step, "seconds": round(time.time() - step_started, 1),
-                              "tokens_in": None, "tokens_out": None, "cost": None,
-                              "finish_reason": None, "tool_calls": []})
-            break
-
-        # Send the reply back exactly as it came: thinking models need their reasoning back.
-        messages.append(message.model_dump(exclude_none=True))
-
-        record = {"step": step, "seconds": round(time.time() - step_started, 1),
-                  "tokens_in": tokens_in, "tokens_out": tokens_out, "cost": llm.cost(response),
-                  "finish_reason": response.choices[0].finish_reason, "tool_calls": []}
-        steps.append(record)
-
-        # No tool asked for: this is the answer.
-        if not message.tool_calls:
-            answer = message.content or ""
-            if record["finish_reason"] == "length":
-                answer += f"\n\n[Cut off: the reply reached the {MAX_TOKENS}-token limit.]"
-            if not answer.strip():
-                answer = "Stopped: the model returned an empty reply. Please try again."
-            break
-
-        # Told to answer but asked for tools anyway: don't run them.
-        if last:
-            break
-
-        # Run each tool, and send the result back with the call's id.
+    # One step per model reply, with the tools it asked for and what they returned.
+    steps = []
+    limit_reached = None
+    for message in messages:
+        if not isinstance(message, AIMessage):
+            continue
+        calls = []
         for call in message.tool_calls:
-            print(f"  step {step}: {call.function.name} {call.function.arguments[:150]}")
-            result = tools.run_tool(db, call.function.name, call.function.arguments)
-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
-            record["tool_calls"].append({"name": call.function.name,
-                                         "arguments": call.function.arguments,
-                                         "result": result})
+            calls.append({"name": call["name"],
+                          "arguments": json.dumps(call["args"], ensure_ascii=False),
+                          "result": results.get(call["id"], "")})
+        for call in message.invalid_tool_calls:
+            calls.append({"name": call["name"] or "", "arguments": call["args"] or "",
+                          "result": results.get(call["id"], "")})
+        usage = message.usage_metadata or {}
+        steps.append({"step": len(steps) + 1,
+                      "seconds": message.response_metadata.get("seconds", 0.0),
+                      "tokens_in": usage.get("input_tokens"),
+                      "tokens_out": usage.get("output_tokens"),
+                      "cost": llm.cost(message),
+                      "finish_reason": message.response_metadata.get("finish_reason"),
+                      "tool_calls": calls})
+        if message.response_metadata.get("limit_reached"):
+            limit_reached = message.response_metadata["limit_reached"]
 
-    if answer is None:
-        if limit_reached == "cost":
-            answer = f"Stopped: the cost limit of ${MAX_COST:.2f} was reached before an answer."
-        else:
-            answer = f"Stopped: no answer after {MAX_STEPS} steps."
+    if error:
+        answer = UNAVAILABLE
+    else:
+        last = messages[-1]
+        answer = last.text
+        if last.response_metadata.get("finish_reason") == "length":
+            answer += f"\n\n[Cut off: the reply reached the {MAX_TOKENS}-token limit.]"
+        if not answer.strip():
+            if limit_reached == "cost":
+                answer = f"Stopped: the cost limit of ${MAX_COST:.2f} was reached before an answer."
+            elif limit_reached == "steps":
+                answer = f"Stopped: no answer after {MAX_STEPS} steps."
+            else:
+                answer = "Stopped: the model returned an empty reply. Please try again."
 
     run = {
         "question": question,
@@ -150,11 +191,11 @@ def ask(question, client=None, db=None):
         "answer": answer,
         "steps": len(steps),
         "seconds": round(time.time() - started, 1),
-        "cost": total_cost(steps),
+        "cost": total_cost([m for m in messages if isinstance(m, AIMessage)]),
         "limit_reached": limit_reached,
         "error": error,
         "step_details": steps,
-        "messages": messages,
+        "messages": messages_to_dict([SystemMessage(instructions)] + messages),
     }
     run["file"] = save(run)
     return run

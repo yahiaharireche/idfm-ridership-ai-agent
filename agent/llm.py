@@ -1,12 +1,12 @@
-# Talks to the language model through OpenRouter.
-# OpenRouter uses the same request format as OpenAI, so the openai package works
-# as the client. It is not tied to OpenAI's own models.
+# Talks to the language model through OpenRouter, using LangChain's
+# ChatOpenRouter model.
 
 import os
 
-import openai
+from langchain_openrouter import ChatOpenRouter
 
-BASE_URL = "https://openrouter.ai/api/v1"
+from agent import settings
+
 MODEL = "deepseek/deepseek-v4.1-flash"   # a fixed version, so it never changes by itself
 KEY_FILE = ".env"
 
@@ -31,12 +31,19 @@ def read_key():
     raise SystemExit(f"OPENROUTER_API_KEY is empty in {KEY_FILE}. Paste your key after the = sign.")
 
 
-def connect():
-    """A client for OpenRouter. Gives up on a reply after 120 s, and retries twice on a temporary failure."""
-    return openai.OpenAI(base_url=BASE_URL, api_key=read_key(), timeout=120, max_retries=2)
+def connect(model=MODEL, reasoning=None):
+    """A LangChain chat model on OpenRouter."""
+    return ChatOpenRouter(
+        model=model,
+        api_key=read_key(),
+        max_tokens=settings.MAX_TOKENS,   # longest reply allowed per step
+        timeout=120_000,                  # in milliseconds: give up on a reply after 2 minutes
+        max_retries=2,                    # try again twice if the service has a temporary problem
+        openrouter_provider={"sort": "throughput"},   # use the fastest company serving the model
+        reasoning=reasoning,
+    )
 
 
-def cost(response):
-    """What one request cost in dollars. OpenRouter adds it as an extra field."""
-    extra = response.usage.model_extra or {}
-    return extra.get("cost")
+def cost(message):
+    """What one reply cost in dollars, or None if OpenRouter didn't say."""
+    return message.response_metadata.get("cost")

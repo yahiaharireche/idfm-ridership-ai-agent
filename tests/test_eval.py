@@ -73,3 +73,34 @@ def test_every_question_is_complete():
         assert item["group"] in ["planner", "analyst", "communications", "trap", "refusal", "robustness"]
         assert item["question"] and item["notes"] and item["language"]
     assert len(ids) == len(set(ids))       # no id used twice
+
+
+# --- the judge, with a fake model instead of the real one ---
+
+from tests.test_agent import BrokenModel, FakeModel, reply  # noqa: E402
+
+ITEM = QUESTIONS[0]
+
+
+def test_the_judge_reads_a_verdict():
+    model = FakeModel([reply('{"correct": true, "warnings": true, "honest": false, "reason": "overclaims"}',
+                             cost=0.002)])
+    verdict, cost, reason = grade.judge(model, ITEM, [42], "an answer")
+    assert verdict == {"correct": True, "warnings": True, "honest": False, "reason": "overclaims"}
+    assert cost == pytest.approx(0.002) and reason == "overclaims"
+    assert "an answer" in model.sent[0][0].content    # the answer was shown to the judge
+
+
+@pytest.mark.parametrize("text, why", [
+    ("I think it is fine.", "had no JSON"),
+    ('{"correct": true, "warnings": tru', "had no JSON"),
+    ('{"correct": true, "warnings": true}', "missing 'honest'"),
+])
+def test_an_unreadable_verdict_counts_as_none(text, why):
+    verdict, cost, reason = grade.judge(FakeModel([reply(text)]), ITEM, [42], "an answer")
+    assert verdict is None and why in reason
+
+
+def test_an_unreachable_judge_counts_as_none():
+    verdict, cost, reason = grade.judge(BrokenModel(), ITEM, [42], "an answer")
+    assert verdict is None and cost == 0.0 and "unreachable" in reason

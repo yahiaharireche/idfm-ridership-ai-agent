@@ -3,14 +3,16 @@
 #   run_query            - run one SELECT and get the result
 #   warnings_for_period  - known problems in the data between two dates
 #
-# The model never touches the database itself. It asks for a tool, we run it,
-# and we send the result back as text. All the safety checks are in this file.
+# The model never touches the database itself. It asks for a tool, LangChain
+# runs it, and the result goes back to the model as text. All the safety
+# checks are in this file.
 
 import datetime
-import json
 import threading
+from typing import Annotated
 
 import duckdb
+from langchain_core.tools import tool
 
 from agent import settings
 
@@ -140,92 +142,50 @@ def warnings_for_period(db, start, end):
     return result
 
 
-# What the model is told about the tools. It can't read the code above, only this.
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "describe_database",
-            "description": "Lists what is in the ridership database. Without a table name: every "
-                           "table, its size and what it holds. With a table name: every column of "
-                           "that table, its type and its meaning. Use it before writing a query, "
-                           "to get the exact table and column names.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "table": {"type": "string",
-                              "description": "A table name, e.g. fact_rail_daily. Leave out to list all tables."},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_query",
-            "description": f"Runs one read-only SQL query on the ridership database (DuckDB SQL) and "
-                           f"returns the result as text. Only one SELECT statement is allowed. At most "
-                           f"{MAX_ROWS} rows come back, and a query running longer than "
-                           f"{TIMEOUT_SECONDS} seconds is stopped: aggregate with SUM, COUNT and "
-                           f"GROUP BY rather than reading raw rows. Errors come back as text starting "
-                           f"with 'Error:'; read them and fix the query.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "sql": {"type": "string", "description": "One SELECT statement."},
-                },
-                "required": ["sql"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "warnings_for_period",
-            "description": f"Lists the known problems in the data that overlap a period: what each "
-                           f"one makes unreliable (totals, per station, per line, per ticket category, "
-                           f"hourly shares) and how many rows and taps it covers. Use it for the "
-                           f"period of every question before giving an answer, and pass on the "
-                           f"warnings that apply. The data covers {FIRST_DAY} to {LAST_DAY}.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "start": {"type": "string", "description": "First day of the period, written YYYY-MM-DD."},
-                    "end": {"type": "string", "description": "Last day of the period, written YYYY-MM-DD."},
-                },
-                "required": ["start", "end"],
-            },
-        },
-    },
-]
+# The tools as LangChain sees them. The model only reads each name, description
+# and inputs, never the code. LangChain checks the inputs before running a
+# tool, and sends any mistake back to the model as an error.
+
+DESCRIBE_DATABASE = (
+    "Lists what is in the ridership database. Without a table name: every table, its size "
+    "and what it holds. With a table name: every column of that table, its type and its "
+    "meaning. Use it before writing a query, to get the exact table and column names."
+)
+
+RUN_QUERY = (
+    f"Runs one read-only SQL query on the ridership database (DuckDB SQL) and returns the "
+    f"result as text. Only one SELECT statement is allowed. At most {MAX_ROWS} rows come "
+    f"back, and a query running longer than {TIMEOUT_SECONDS} seconds is stopped: aggregate "
+    f"with SUM, COUNT and GROUP BY rather than reading raw rows. Errors come back as text "
+    f"starting with 'Error:'; read them and fix the query."
+)
+
+WARNINGS_FOR_PERIOD = (
+    f"Lists the known problems in the data that overlap a period: what each one makes "
+    f"unreliable (totals, per station, per line, per ticket category, hourly shares) and how "
+    f"many rows and taps it covers. Use it for the period of every question before giving an "
+    f"answer, and pass on the warnings that apply. The data covers {FIRST_DAY} to {LAST_DAY}."
+)
 
 
-def run_tool(db, name, arguments):
-    """Run the tool the model asked for. Nothing the model sends is trusted."""
-    # The inputs arrive as JSON text, like '{"sql": "SELECT 1"}'.
-    try:
-        inputs = json.loads(arguments or "{}")
-    except json.JSONDecodeError as error:
-        return f"Error: the inputs are not valid JSON ({error})."
-    if not isinstance(inputs, dict):
-        return 'Error: the inputs must be a JSON object, like {"sql": "SELECT 1"}.'
-    for key, value in inputs.items():
-        if not isinstance(value, str):
-            return f"Error: the input '{key}' must be text."
+def make_tools(db):
+    """The three tools, all using the same database connection."""
 
-    if name == "describe_database":
-        return describe_database(db, inputs.get("table"))
+    @tool("describe_database", description=DESCRIBE_DATABASE)
+    def describe_database_tool(
+        table: Annotated[str | None, "A table name, e.g. fact_rail_daily. Leave out to list all tables."] = None,
+    ) -> str:
+        return describe_database(db, table)
 
-    if name == "run_query":
-        if "sql" not in inputs:
-            return "Error: run_query needs the input 'sql'."
-        return run_query(db, inputs["sql"])
+    @tool("run_query", description=RUN_QUERY)
+    def run_query_tool(sql: Annotated[str, "One SELECT statement."]) -> str:
+        return run_query(db, sql)
 
-    if name == "warnings_for_period":
-        if "start" not in inputs or "end" not in inputs:
-            return "Error: warnings_for_period needs the inputs 'start' and 'end'."
-        return warnings_for_period(db, inputs["start"], inputs["end"])
+    @tool("warnings_for_period", description=WARNINGS_FOR_PERIOD)
+    def warnings_for_period_tool(
+        start: Annotated[str, "First day of the period, written YYYY-MM-DD."],
+        end: Annotated[str, "Last day of the period, written YYYY-MM-DD."],
+    ) -> str:
+        return warnings_for_period(db, start, end)
 
-    return (f"Error: there is no tool called '{name}'. "
-            "The tools are: describe_database, run_query, warnings_for_period.")
+    return [describe_database_tool, run_query_tool, warnings_for_period_tool]

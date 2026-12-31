@@ -10,15 +10,11 @@ sys.path.insert(0, ".")   # so "agent" can be imported when run as a script
 
 from agent import llm
 
-client = llm.connect()
+model = llm.connect()
 start = time.time()
-response = client.chat.completions.create(
-    model=llm.MODEL,
-    messages=[{"role": "user", "content": "In one short sentence: what is a public transport ridership statistic?"}],
-    max_tokens=2000,
-)
+reply = model.invoke("In one short sentence: what is a public transport ridership statistic?")
 
-usage = response.usage
-print(f"{llm.MODEL}  {time.time() - start:.1f} s  {usage.prompt_tokens} tokens in, "
-      f"{usage.completion_tokens} out  ${llm.cost(response)}")
-print(response.choices[0].message.content)
+usage = reply.usage_metadata or {}
+print(f"{llm.MODEL}  {time.time() - start:.1f} s  {usage.get('input_tokens')} tokens in, "
+      f"{usage.get('output_tokens')} out  ${llm.cost(reply)}")
+print(reply.text)

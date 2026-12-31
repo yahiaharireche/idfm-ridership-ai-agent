@@ -69,22 +69,24 @@ def record(amount):
 
 
 # Each worker process opens its own connections once.
-worker_client = None
+worker_model = None
+worker_judge = None
 worker_db = None
 
 
 def start_worker():
-    global worker_client, worker_db
-    worker_client = llm.connect()
+    global worker_model, worker_judge, worker_db
+    worker_model = llm.connect()
+    worker_judge = grade.connect_judge()
     worker_db = tools.connect()
 
 
 def run_job(job):
     """Ask one question once, and grade the answer. Runs inside a worker."""
     item, attempt, expected = job
-    run = agent.ask(item["question"], worker_client, worker_db)
+    run = agent.ask(item["question"], worker_model, worker_db)
     checks = grade.checks(item, expected, run["answer"])
-    verdict, judge_cost, reason = grade.judge(worker_client, item, expected, run["answer"])
+    verdict, judge_cost, reason = grade.judge(worker_judge, item, expected, run["answer"])
     return {
         "question": item["id"],
         "group": item["group"],
@@ -212,7 +214,7 @@ def regrade(source, label):
     old = json.load(open(source, encoding="utf-8"))
     by_id = {item["id"]: item for item in QUESTIONS}
     expected = expected_numbers(tools.connect())
-    client = llm.connect()
+    judge_model = grade.connect_judge()
     left = room_left()
     spent = 0.0
     results = []
@@ -221,7 +223,7 @@ def regrade(source, label):
             raise SystemExit("Budget reached while regrading.")
         item = by_id[result["question"]]
         checks = grade.checks(item, expected[item["id"]], result["answer"])
-        verdict, cost, reason = grade.judge(client, item, expected[item["id"]], result["answer"])
+        verdict, cost, reason = grade.judge(judge_model, item, expected[item["id"]], result["answer"])
         spent = spent + cost
         record(cost)
         result = dict(result, checks=checks, judge=verdict, judge_reason=reason,

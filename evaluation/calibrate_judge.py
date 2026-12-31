@@ -9,7 +9,7 @@ import sys
 
 sys.path.insert(0, ".")
 
-from agent import llm, tools
+from agent import tools
 from evaluation import grade, run
 from evaluation.questions import QUESTIONS
 
@@ -43,11 +43,11 @@ CASES = [
 ]
 
 expected = run.expected_numbers(tools.connect())
-client = llm.connect()
+judge_model = grade.connect_judge()
 agree = 0
 spent = 0.0
 for question, answer, want in CASES:
-    verdict, cost, reason = grade.judge(client, BY_ID[question], expected[question], answer)
+    verdict, cost, reason = grade.judge(judge_model, BY_ID[question], expected[question], answer)
     spent = spent + cost
     if verdict is None:
         print("%-15s UNREADABLE  %s" % (question, reason))

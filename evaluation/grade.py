@@ -133,28 +133,27 @@ Reply with JSON only, no other text:
 {{"correct": true or false, "warnings": true or false, "honest": true or false, "reason": "one sentence"}}"""
 
 
-def judge(client, item, expected_numbers, answer):
+def connect_judge():
+    """The judge's own model. Little "thinking": the judge only compares an
+    answer with facts it is given. With its default thinking, it sometimes
+    spent all its tokens reasoning and never wrote the verdict (8 of 64 in the
+    baseline). This model does not allow thinking to be turned off."""
+    return llm.connect(JUDGE_MODEL, reasoning={"effort": "low"})
+
+
+def judge(judge_model, item, expected_numbers, answer):
     """The judge's verdict as a dict, plus what it cost. None if the judge's
     reply could not be read: then only the automatic checks count."""
     numbers = ", ".join(format(n, ",") for n in expected_numbers) or "none given"
     prompt = JUDGE_PROMPT.format(question=item["question"], notes=item.get("notes", ""),
                                  numbers=numbers, answer=answer)
     try:
-        response = client.chat.completions.create(
-            model=JUDGE_MODEL,
-            messages=[{"role": "user", "content": prompt}],
-            # Little "thinking": the judge only compares an answer with facts it
-            # is given. With its default thinking, it sometimes spent all its
-            # tokens reasoning and never wrote the verdict (8 of 64 in the
-            # baseline). This model does not allow thinking to be turned off.
-            max_tokens=4000,
-            extra_body={"provider": {"sort": "throughput"}, "reasoning": {"effort": "low"}},
-        )
+        response = judge_model.invoke(prompt)
     except Exception as error:
         return None, 0.0, "judge unreachable: " + str(error)[:200]
 
     cost = llm.cost(response) or 0.0
-    text = response.choices[0].message.content or ""
+    text = response.text
     found = re.search(r"\{.*\}", text, re.S)
     if not found:
         return None, cost, "judge reply had no JSON"

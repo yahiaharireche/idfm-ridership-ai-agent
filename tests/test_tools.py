@@ -146,29 +146,18 @@ def test_warnings_refuse_bad_dates(db, start, end, message):
     assert message in result
 
 
-# --- run_tool: whatever the model writes, an answer and never a crash ---
+# --- the tools as LangChain sees them ---
+# What happens when the model sends a bad call (an unknown tool, a missing
+# input, broken JSON) is tested in test_agent.py, through the whole agent.
 
-def test_run_tool_runs_the_tool(db):
-    assert tools.run_tool(db, "run_query", '{"sql": "SELECT 41 + 1 AS n"}').startswith("n\n42")
-
-
-@pytest.mark.parametrize("name, arguments, message", [
-    ("drop_everything", '{}', "no tool called"),
-    ("run_query", '{"sql": ', "not valid JSON"),
-    ("run_query", '["SELECT 1"]', "JSON object"),
-    ("run_query", '{"sql": 42}', "must be text"),
-    ("run_query", '{"query": "SELECT 1"}', "needs the input 'sql'"),
-    ("warnings_for_period", '{"start": "2016-01-01"}', "needs the inputs 'start' and 'end'"),
-    ("describe_database", '{"table": ["a", "b"]}', "must be text"),
-])
-def test_run_tool_refuses_bad_calls(db, name, arguments, message):
-    result = tools.run_tool(db, name, arguments)
-    assert result.startswith("Error:")
-    assert message in result
+def test_make_tools_gives_the_three_tools(db):
+    assert [t.name for t in tools.make_tools(db)] == ["describe_database", "run_query", "warnings_for_period"]
 
 
-def test_run_tool_ignores_inputs_a_tool_does_not_take(db):
-    assert tools.run_tool(db, "describe_database", '{"tabel": "x"}').startswith("Tables")
+def test_a_langchain_tool_runs_the_safe_function(db):
+    run_query = tools.make_tools(db)[1]
+    assert run_query.invoke({"sql": "SELECT 41 + 1 AS n"}).startswith("n\n42")
+    assert run_query.invoke({"sql": "DROP TABLE dim_line"}).startswith("Error: only SELECT")
 
 
 # --- after every attack above, the data is untouched ---

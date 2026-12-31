@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 import api
 from agent import agent, limits, settings, tools
-from tests.test_agent import BrokenClient, FakeClient, reply
+from tests.test_agent import BrokenModel, FakeModel, reply
 
 QUERY = '{"sql": "SELECT 41 + 1 AS n"}'
 BAD_QUERY = '{"sql": "SELECT nothing_here"}'
@@ -61,7 +61,7 @@ def refused(question, ip, client, db):
 # --- the evidence behind an answer ---
 
 def test_the_answer_carries_the_evidence(db):
-    client = FakeClient([
+    client = FakeModel([
         reply(calls=[("a", "run_query", QUERY), ("b", "warnings_for_period", WARNINGS)]),
         reply("The answer is 42."),
     ])
@@ -76,22 +76,22 @@ def test_the_answer_carries_the_evidence(db):
 
 
 def test_a_failed_query_is_marked(db):
-    client = FakeClient([reply(calls=[("a", "run_query", BAD_QUERY)]), reply("Sorry.")])
+    client = FakeModel([reply(calls=[("a", "run_query", BAD_QUERY)]), reply("Sorry.")])
     assert ask("question", "1.1.1.1", client, db)["queries"][0]["failed"] is True
 
 
 def test_warnings_read_with_a_query_count(db):
     query = '{"sql": "SELECT flag_id FROM warnings_between(\'2016-01-01\', \'2016-12-31\')"}'
-    client = FakeClient([reply(calls=[("a", "run_query", query)]), reply("ok")])
+    client = FakeModel([reply(calls=[("a", "run_query", query)]), reply("ok")])
     assert ask("question", "1.1.1.1", client, db)["warnings"] != []
 
 
 def test_unchecked_warnings_come_back_empty(db):
-    assert ask("question", "1.1.1.1", FakeClient([reply("ok")]), db)["warnings"] == []
+    assert ask("question", "1.1.1.1", FakeModel([reply("ok")]), db)["warnings"] == []
 
 
 def test_broken_arguments_do_not_break_the_answer(db):
-    client = FakeClient([reply(calls=[("a", "run_query", '{"sql": ')]), reply("ok")])
+    client = FakeModel([reply(calls=[("a", "run_query", '{"sql": ')]), reply("ok")])
     body = ask("question", "1.1.1.1", client, db)
     assert body["answer"] == "ok"
     assert body["queries"][0]["sql"] == '{"sql": '    # what the model wrote, unparsed
@@ -99,26 +99,25 @@ def test_broken_arguments_do_not_break_the_answer(db):
 
 def test_long_results_are_cut_in_the_steps(db):
     query = '{"sql": "SELECT repeat(\'x\', 25000) AS long"}'
-    client = FakeClient([reply(calls=[("a", "run_query", query)]), reply("ok")])
+    client = FakeModel([reply(calls=[("a", "run_query", query)]), reply("ok")])
     result = ask("question", "1.1.1.1", client, db)["steps"][0]["tool_calls"][0]["result"]
     assert "cut here" in result and len(result) < 25000
 
 
 def test_an_early_stop_is_reported(db):
-    expensive = reply(calls=[("a", "run_query", QUERY)])
-    expensive["usage"]["cost"] = 0.06
-    client = FakeClient([expensive, reply("What I have.")])
+    expensive = reply(calls=[("a", "run_query", QUERY)], cost=0.06)
+    client = FakeModel([expensive, reply("What I have.")])
     assert ask("question", "1.1.1.1", client, db)["limit_reached"] == "cost"
 
 
 def test_a_normal_answer_reports_no_limit(db):
-    assert ask("question", "1.1.1.1", FakeClient([reply("ok")]), db)["limit_reached"] is None
+    assert ask("question", "1.1.1.1", FakeModel([reply("ok")]), db)["limit_reached"] is None
 
 
 # --- the limits, and the money ---
 
 def test_an_empty_question_uses_no_turn_and_no_money(db):
-    client = FakeClient([reply("no")])
+    client = FakeModel([reply("no")])
     error = refused("  ", "1.1.1.1", client, db)
     assert error.status_code == 400 and error.detail == "Please type a question."
     assert client.sent == []
@@ -126,7 +125,7 @@ def test_an_empty_question_uses_no_turn_and_no_money(db):
 
 
 def test_too_long_a_question_is_refused_before_the_model(db):
-    client = FakeClient([reply("no")])
+    client = FakeModel([reply("no")])
     error = refused("x" * (agent.MAX_QUESTION_LENGTH + 1), "1.1.1.1", client, db)
     assert error.status_code == 400 and "too long" in error.detail
     assert client.sent == []
@@ -134,12 +133,12 @@ def test_too_long_a_question_is_refused_before_the_model(db):
 
 
 def test_the_real_cost_is_what_stays_counted(db):
-    ask("question", "1.1.1.1", FakeClient([reply("ok")]), db)
+    ask("question", "1.1.1.1", FakeModel([reply("ok")]), db)
     assert today_spent() == pytest.approx(0.001)
 
 
 def test_the_person_limit_is_429(db):
-    client = FakeClient([reply("ok")])
+    client = FakeModel([reply("ok")])
     for _ in range(3):
         ask("question", "1.1.1.1", client, db)
     calls = len(client.sent)
@@ -151,7 +150,7 @@ def test_the_person_limit_is_429(db):
 
 def test_the_daily_limit_is_503(db, monkeypatch):
     monkeypatch.setattr(limits, "DAILY_SPENDING_LIMIT", 0.05)
-    client = FakeClient([reply("ok")])
+    client = FakeModel([reply("ok")])
     error = refused("question", "1.1.1.1", client, db)
     assert error.status_code == 503 and error.detail == limits.DAY_IS_OVER
     assert client.sent == []
@@ -163,7 +162,7 @@ def test_a_full_queue_is_refused_and_costs_nothing(db, monkeypatch):
     for _ in range(settings.CONCURRENT_QUESTIONS):
         api.RUNNING.acquire()
     try:
-        client = FakeClient([reply("ok")])
+        client = FakeModel([reply("ok")])
         error = refused("question", "1.1.1.1", client, db)
         assert error.status_code == 503 and error.detail == api.BUSY
         assert client.sent == []
@@ -182,14 +181,14 @@ def free_place():
 
 
 def test_a_place_is_given_back_after_each_question(db):
-    ask("question", "1.1.1.1", FakeClient([reply("ok")]), db)
+    ask("question", "1.1.1.1", FakeModel([reply("ok")]), db)
     assert free_place()
 
 
 # --- when things go wrong ---
 
 def test_a_service_failure_is_503_and_gives_the_money_back(db):
-    error = refused("question", "1.1.1.1", BrokenClient([]), db)
+    error = refused("question", "1.1.1.1", BrokenModel(), db)
     assert error.status_code == 503 and error.detail == agent.UNAVAILABLE
     assert today_spent() == 0
 
@@ -199,7 +198,7 @@ def test_a_crash_is_500_and_keeps_the_reservation(db, monkeypatch):
     def crash(*args):
         raise RuntimeError("secret detail")
     monkeypatch.setattr(agent, "ask", crash)
-    error = refused("question", "1.1.1.1", FakeClient([reply("no")]), db)
+    error = refused("question", "1.1.1.1", FakeModel([reply("no")]), db)
     assert error.status_code == 500 and error.detail == api.UNEXPECTED
     assert "secret detail" not in error.detail
     assert today_spent() == pytest.approx(0.10)
@@ -209,7 +208,7 @@ def test_a_crash_gives_its_place_back(db, monkeypatch):
     def crash(*args):
         raise RuntimeError("boom")
     monkeypatch.setattr(agent, "ask", crash)
-    refused("question", "1.1.1.1", FakeClient([reply("no")]), db)
+    refused("question", "1.1.1.1", FakeModel([reply("no")]), db)
     assert free_place()
 
 
@@ -217,7 +216,7 @@ def test_if_limits_cannot_be_checked_nothing_runs(db, monkeypatch):
     def crash(*args):
         raise OSError("disk full")
     monkeypatch.setattr(limits, "connect", crash)
-    client = FakeClient([reply("no")])
+    client = FakeModel([reply("no")])
     error = refused("question", "1.1.1.1", client, db)
     assert error.status_code == 500 and error.detail == api.UNEXPECTED
     assert client.sent == []
@@ -252,7 +251,7 @@ def test_an_unknown_caller_is_still_counted(monkeypatch):
 @pytest.fixture
 def http(db):
     """A caller talking to the real app, with the fake model behind it."""
-    client = FakeClient([reply("The answer is 42.")])
+    client = FakeModel([reply("The answer is 42.")])
     api.app.dependency_overrides[api.get_client] = lambda: client
     api.app.dependency_overrides[api.get_db] = lambda: db
     caller = TestClient(api.app)
